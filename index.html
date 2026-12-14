@@ -402,12 +402,48 @@ $('#bGal').onclick=()=>{target=null;$('#fGal').click()};
 $('#addPhoto').onclick=()=>{target=cur;$('#fGal').click()};
 for(const f of ['#fCam','#fGal'])$(f).addEventListener('change',e=>{const file=e.target.files[0];e.target.value='';if(file)scan(file)});
 function shrink(file){return new Promise((ok,ko)=>{const img=new Image(),u=URL.createObjectURL(file);img.onload=()=>{const s=Math.min(1,1600/Math.max(img.width,img.height)),c=document.createElement('canvas');c.width=Math.round(img.width*s);c.height=Math.round(img.height*s);c.getContext('2d').drawImage(img,0,0,c.width,c.height);URL.revokeObjectURL(u);c.toBlob(b=>b?ok(b):ko(new Error('img')),'image/jpeg',.85)};img.onerror=()=>ko(new Error('img'));img.src=u})}
-$('#scanCancel').onclick=()=>{abort&&abort.abort();$('#scan').hidden=true};
+$('#scanCancel').onclick=()=>{abort&&abort.abort();cancelled=true;$('#scan').hidden=true};
+/* lector de texto en el propio dispositivo (cuando Claude no está disponible) */
+let tess=null,ocr=null,cancelled=false;
+function loadTess(){return tess||(tess=new Promise((ok,ko)=>{if(window.Tesseract)return ok();const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';s.onload=ok;s.onerror=()=>{tess=null;ko(new Error('load'))};document.head.appendChild(s)}))}
+function parseText(t){
+  const lines=String(t||'').split(/\r?\n/).map(l=>l.replace(/\s+/g,' ').trim()).filter(l=>l.replace(/[^\p{L}\p{N}]/gu,'').length>=2);
+  let title='';
+  if(lines.length>1&&/:$/.test(lines[0]))title=lines.shift().replace(/:$/,'');
+  const items=lines.map(l=>{
+    const done=/^(\[[xX✓✔]\]|[☑☒✓✔])/.test(l);
+    const text=l.replace(/^(\[[ xX✓✔]?\]|[☐☑☒□■✓✔•·\-–—*>]|\d{1,2}[.)])\s*/,'').trim();
+    return {text,done}}).filter(i=>i.text);
+  return {title,items,alarms:[]};
+}
+async function scanLocal(blob){
+  cancelled=false;
+  try{
+    $('#scanMsg').textContent='Cargando el lector de texto (solo la primera vez tarda un poco)…';
+    await loadTess();
+    if(!ocr)ocr=await Tesseract.createWorker('spa',1,{logger:m=>{if(m.status==='recognizing text')$('#scanMsg').textContent=`Leyendo el texto… ${Math.round(m.progress*100)} %`}});
+    $('#scanMsg').textContent='Leyendo el texto…';
+    const {data}=await ocr.recognize(blob);
+    if(cancelled)return;
+    applyResult(parseText(data.text),'No he encontrado texto. Prueba con más luz, la hoja recta y entera en la foto.');
+  }catch(e){if(cancelled)return;$('#scan').hidden=true;toast('No se pudo leer el texto. Comprueba la conexión a internet e inténtalo otra vez.')}
+}
+function applyResult(j,emptyMsg){
+  const items=(Array.isArray(j.items)?j.items:[]).filter(i=>i&&String(i.text||'').trim()).map(i=>({id:uid(),text:String(i.text).trim(),done:!!i.done}));
+  const alarms=(Array.isArray(j.alarms)?j.alarms:[]).filter(a=>a&&parseWhen(a.when)).map(a=>({id:uid(),when:String(a.when).slice(0,16),label:String(a.label||j.title||'Recordatorio').slice(0,120),fired:parseWhen(a.when)<=Date.now()}));
+  $('#scan').hidden=true;
+  if(!items.length)return toast(emptyMsg);
+  let n=target&&byId(target);
+  if(n){n.items.push(...items);n.alarms=(n.alarms||[]).concat(alarms);save(n)}
+  else n=newNote(String(j.title||'').slice(0,80)||'Nota de foto',items),n.alarms=alarms,save(n);
+  open(n.id);
+  toast(`${items.length} casillas creadas${alarms.length?` y ${alarms.length} alarma${alarms.length>1?'s':''}`:''}. Revisa y corrige lo que haga falta.`);
+}
 async function scan(file){
   $('#scan').hidden=false;$('#scanMsg').textContent='Preparando la foto…';
   let blob;try{blob=await shrink(file)}catch(e){$('#scan').hidden=true;return toast('No pude abrir esa imagen. Prueba con una foto JPG o PNG.')}
   $('#scanImg').src=URL.createObjectURL(blob);
-  if(!sample){$('#scan').hidden=true;return toast('La lectura de fotos no está disponible aquí. Abre la app en claude.ai con tu cuenta.')}
+  if(!sample)return scanLocal(blob);
   $('#scanMsg').textContent='Leyendo tu letra…';
   const t=new Date(),today=`${t.getFullYear()}-${pad(t.getMonth()+1)}-${pad(t.getDate())}`;
   const prompt=`Eres un transcriptor de notas manuscritas. La imagen es una hoja escrita a mano (lista, tareas o apuntes). Hoy es ${today} (${t.toLocaleDateString('es-ES',{weekday:'long'})}).
@@ -421,15 +457,7 @@ Si no puedes leer nada, responde {"title":"","items":[],"alarms":[]}.`;
   try{
     const r=await sample(prompt,{images:[blob],signal:abort.signal,modelTier:'default',onText:({text})=>{const k=(text.match(/"text"/g)||[]).length;if(k)$('#scanMsg').textContent=`Leyendo tu letra… ${k} ${k===1?'línea':'líneas'}`}});
     const s=r.text,j=JSON.parse(s.slice(s.indexOf('{'),s.lastIndexOf('}')+1));
-    const items=(Array.isArray(j.items)?j.items:[]).filter(i=>i&&String(i.text||'').trim()).map(i=>({id:uid(),text:String(i.text).trim(),done:!!i.done}));
-    const alarms=(Array.isArray(j.alarms)?j.alarms:[]).filter(a=>a&&parseWhen(a.when)).map(a=>({id:uid(),when:String(a.when).slice(0,16),label:String(a.label||j.title||'Recordatorio').slice(0,120),fired:parseWhen(a.when)<=Date.now()}));
-    $('#scan').hidden=true;
-    if(!items.length)return toast('No he podido leer la hoja. Prueba con más luz y la hoja entera en la foto.');
-    let n=target&&byId(target);
-    if(n){n.items.push(...items);n.alarms=(n.alarms||[]).concat(alarms);save(n)}
-    else n=newNote(String(j.title||'').slice(0,80)||'Nota de foto',items),n.alarms=alarms,save(n);
-    open(n.id);
-    toast(`${items.length} casillas creadas${alarms.length?` y ${alarms.length} alarma${alarms.length>1?'s':''}`:''}. Revisa y corrige lo que haga falta.`);
+    applyResult(j,'No he podido leer la hoja. Prueba con más luz y la hoja entera en la foto.');
   }catch(e){
     $('#scan').hidden=true;
     if(e&&e.name==='AbortError')return;
